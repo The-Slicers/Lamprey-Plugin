@@ -3,4 +3,4 @@
 *.jar
 *.class
 
-!Non-CLI-Testing/QuorumSlicer.dll
+!Non-CLI-Testing/OrcaSlicer.dll
