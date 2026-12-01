@@ -1,66 +1,31 @@
-/*
- * SlicerJNI.cpp
- *
- * JNI bridge between Quorum's Libraries.Game.Graphics.Models.Printing.Slicer
- * and OrcaSlicer.
- *
- * Java side (plugins.quorum.Libraries.Game.Graphics.Models.Printing.Slicer):
- *
- *     private static native String OrcaSlice(float[] vertices, int[] indices,
- *             String settings, String filament, String outputFolder);
- *     private static native void SetOrcaSlicerPath(String path);
- *
- * What it does
- *   1. Validates the mesh (xyz floats, triangle index list).
- *   2. Writes it as a binary STL into the output folder, converting Quorum's
- *      Y-up coordinates to the Z-up coordinates slicers use.
- *   3. Runs OrcaSlicer's command line slicer on it:
- *          --slice 0 --arrange 1 --ensure-on-bed
- *          --load-settings "machine.json;process.json"
- *          --load-filaments "filament.json"
- *          --outputdir <outputFolder> <model.stl>
- *   4. Returns the absolute path of the G-code it produced.
- *
- * Why OrcaSlicer runs as a child process
- *   OrcaSlicer.dll exports only one usable C function, orcaslicer_main(argc,
- *   wchar_t** argv), which is the CLI's main(); none of libslic3r's classes
- *   are exported. Calling it inside the JVM does not work: OrcaSlicer finds
- *   its "resources" folder (every printer/filament profile) relative to the
- *   running executable, which would be java.exe. It also installs process-
- *   wide crash and new_handlers. On Windows, orca-slicer.exe is OrcaSlicer's
- *   own tiny launcher that LoadLibrary()s OrcaSlicer.dll and calls
- *   orcaslicer_main, so running it is how OrcaSlicer.dll gets called. On
- *   macOS and Linux there is no separate library; the CLI is the main binary.
- *   Running out of process also means a crash in the slicer cannot take the
- *   Quorum program down with it.
- *
- * Finding OrcaSlicer (first match wins)
- *   1. The path given to SetOrcaSlicerPath(). It may be the executable, the
- *      folder that contains it (e.g. the folder holding OrcaSlicer.dll), a
- *      macOS .app bundle, or a Linux AppImage.
- *   2. The ORCASLICER_PATH environment variable (same forms as above).
- *   3. Standard install locations, then the PATH.
- *
- * Builds with any C++17 compiler: MSVC or MinGW on Windows, Clang on macOS,
- * GCC or Clang on Linux. See CMakeLists.txt next to this file.
- */
+
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/Config.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Preset.hpp"
+#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/Utils.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
 
 #include <jni.h>
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -72,40 +37,39 @@
     #endif
     #include <windows.h>
 #else
-    #include <cerrno>
-    #include <fcntl.h>
-    #include <signal.h>
-    #include <spawn.h>
-    #include <sys/stat.h>
-    #include <sys/types.h>
-    #include <sys/wait.h>
-    #include <unistd.h>
-    extern char** environ;
+    #include <dlfcn.h>
 #endif
 
-namespace fs = std::filesystem;
+namespace stdfs = std::filesystem;
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Settings
-// ---------------------------------------------------------------------------
+using namespace Slic3r;
+
+// #### SETTINGS ####
 
 // Quorum (like libGDX) is Y-up; slicers are Z-up. Rotating +90 degrees about X
 // maps (x, y, z) -> (x, -z, y), which keeps triangle winding (so normals stay
 // pointing outward). Set to false if your meshes are already Z-up.
 constexpr bool kConvertYUpToZUp = true;
 
-// Give up on OrcaSlicer if it has not finished after this long.
-constexpr auto kSliceTimeout = std::chrono::minutes(30);
+// Used for whichever of printer / process / filament no file was given for.
+// These are OrcaSlicer's own system preset names (the "name" in their JSON).
+const char* const kDefaultMachine  = "Bambu Lab P2S 0.4 nozzle";
+const char* const kDefaultProcess  = "0.20mm Standard @BBL P2S";
+const char* const kDefaultFilament = "Generic PLA @BBL P2S";
 
-// File names written into the output folder.
-const char* const kModelFileName = "QuorumModel.stl";
-const char* const kGcodeFileName = "QuorumModel.gcode";
-const char* const kLogFileName   = "OrcaSlicer.log";
+// OrcaSlicer's resources folder, next to this library.
+const char* const kResourcesFolderName = "resources";
 
-std::mutex  g_mutex;          // one slice at a time; guards g_orcaPath
-fs::path    g_orcaPath;       // set by SetOrcaSlicerPath
+// G-code name used when Quorum gives no model name.
+const char* const kDefaultGcodeName = "QuorumModel";
+
+std::mutex g_mutex;          // one slice at a time; guards everything below
+bool       g_initialized = false;
+std::unique_ptr<PresetBundle>            g_resolver;        // loads bundled vendor profiles
+std::map<int, DynamicPrintConfig>        g_defaultPresets;  // by Preset::Type, resolved once
+std::optional<DynamicPrintConfig>        g_defaultConfig;   // full config of the default presets
 
 // Thrown inside the bridge, turned into a java.lang.RuntimeException at the
 // JNI boundary. C++ exceptions must never cross into the JVM.
@@ -115,8 +79,9 @@ struct SliceError : std::runtime_error {
 
 // ---------------------------------------------------------------------------
 // Strings: Java strings are UTF-16. Windows paths are UTF-16, POSIX are UTF-8.
-// (GetStringUTFChars returns *modified* UTF-8, which is wrong for paths with
-// characters outside the BMP, so convert from UTF-16 ourselves.)
+// libslic3r takes UTF-8 std::strings everywhere, including paths on Windows.
+// (GetStringUTFChars returns *modified* UTF-8, which is wrong for characters
+// outside the BMP, so convert from UTF-16 ourselves.)
 // ---------------------------------------------------------------------------
 
 std::string Utf16ToUtf8(const std::u16string& in) {
@@ -191,15 +156,17 @@ std::u16string JavaToUtf16(JNIEnv* env, jstring s) {
     return out;
 }
 
-fs::path Utf16ToPath(const std::u16string& s) {
+std::string JavaToUtf8(JNIEnv* env, jstring s) { return Utf16ToUtf8(JavaToUtf16(env, s)); }
+
+stdfs::path Utf16ToPath(const std::u16string& s) {
 #ifdef _WIN32
-    return fs::path(std::wstring(s.begin(), s.end()));
+    return stdfs::path(std::wstring(s.begin(), s.end()));
 #else
-    return fs::path(Utf16ToUtf8(s));
+    return stdfs::path(Utf16ToUtf8(s));
 #endif
 }
 
-std::u16string PathToUtf16(const fs::path& p) {
+std::u16string PathToUtf16(const stdfs::path& p) {
 #ifdef _WIN32
     const std::wstring& w = p.native();
     return std::u16string(w.begin(), w.end());
@@ -208,12 +175,18 @@ std::u16string PathToUtf16(const fs::path& p) {
 #endif
 }
 
-// Human-readable path for error messages (UTF-8).
-std::string Show(const fs::path& p) { return Utf16ToUtf8(PathToUtf16(p)); }
+// UTF-8 path: what libslic3r expects, and readable in error messages.
+std::string Show(const stdfs::path& p) { return Utf16ToUtf8(PathToUtf16(p)); }
+
+stdfs::path Utf8ToPath(const std::string& s) { return Utf16ToPath(Utf8ToUtf16(s)); }
 
 jstring NewJavaString(JNIEnv* env, const std::u16string& s) {
     return env->NewString(reinterpret_cast<const jchar*>(s.data()),
                           static_cast<jsize>(s.size()));
+}
+
+jstring NewJavaString(JNIEnv* env, const std::string& utf8) {
+    return NewJavaString(env, Utf8ToUtf16(utf8));
 }
 
 void ThrowJava(JNIEnv* env, const char* className, const std::string& message) {
@@ -221,7 +194,7 @@ void ThrowJava(JNIEnv* env, const char* className, const std::string& message) {
     jclass cls = env->FindClass(className);
     if (cls == nullptr) return;         // FindClass already threw
     // ThrowNew wants modified UTF-8; going through NewString keeps any
-    // non-ASCII path in the message intact.
+    // non-ASCII text in the message intact.
     jmethodID ctor = env->GetMethodID(cls, "<init>", "(Ljava/lang/String;)V");
     jstring jmsg = NewJavaString(env, Utf8ToUtf16(message));
     if (ctor != nullptr && jmsg != nullptr) {
@@ -230,7 +203,24 @@ void ThrowJava(JNIEnv* env, const char* className, const std::string& message) {
     }
 }
 
-// Split "a.json;b.json" (OrcaSlicer's own list separator) and drop blanks.
+// String[] -> UTF-8 strings. Returns empty for null.
+std::vector<std::string> JavaToStrings(JNIEnv* env, jobjectArray array, const char* what) {
+    std::vector<std::string> out;
+    if (array == nullptr) return out;
+    const jsize n = env->GetArrayLength(array);
+    out.reserve(static_cast<size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        auto s = static_cast<jstring>(env->GetObjectArrayElement(array, i));
+        if (env->ExceptionCheck()) throw SliceError(std::string("Could not read the ") + what + ".");
+        if (s == nullptr)
+            throw SliceError(std::string("Entry ") + std::to_string(i) + " of the " + what + " is undefined.");
+        out.push_back(JavaToUtf8(env, s));
+        env->DeleteLocalRef(s);
+    }
+    return out;
+}
+
+// Split "a.json;b.json" and drop blanks.
 std::vector<std::u16string> SplitList(const std::u16string& s) {
     std::vector<std::u16string> parts;
     std::u16string cur;
@@ -248,490 +238,345 @@ std::vector<std::u16string> SplitList(const std::u16string& s) {
     return parts;
 }
 
-// ---------------------------------------------------------------------------
-// Mesh -> binary STL
-// ---------------------------------------------------------------------------
-
-struct Vec3 { float x, y, z; };
-
-void PutFloat(std::vector<char>& buf, size_t& pos, float f) {
-    uint32_t bits;
-    std::memcpy(&bits, &f, 4);
-    // STL is little-endian regardless of host.
-    buf[pos++] = static_cast<char>(bits & 0xFF);
-    buf[pos++] = static_cast<char>((bits >> 8) & 0xFF);
-    buf[pos++] = static_cast<char>((bits >> 16) & 0xFF);
-    buf[pos++] = static_cast<char>((bits >> 24) & 0xFF);
-}
-
-void PutU32(std::vector<char>& buf, size_t& pos, uint32_t v) {
-    for (int i = 0; i < 4; ++i) buf[pos++] = static_cast<char>((v >> (8 * i)) & 0xFF);
-}
-
-// Returns the number of triangles written.
-size_t WriteBinaryStl(const fs::path& file,
-                      const std::vector<float>& vertices,
-                      const std::vector<int32_t>& indices) {
-    const size_t vertexCount = vertices.size() / 3;
-
-    std::vector<Vec3> points(vertexCount);
-    for (size_t i = 0; i < vertexCount; ++i) {
-        const float x = vertices[3 * i], y = vertices[3 * i + 1], z = vertices[3 * i + 2];
-        points[i] = kConvertYUpToZUp ? Vec3{x, -z, y} : Vec3{x, y, z};
-    }
-
-    // Keep only real triangles: drop ones that reuse a vertex index.
-    std::vector<size_t> kept;
-    kept.reserve(indices.size() / 3);
-    for (size_t t = 0; t + 2 < indices.size(); t += 3) {
-        const int32_t a = indices[t], b = indices[t + 1], c = indices[t + 2];
-        if (a != b && b != c && a != c) kept.push_back(t);
-    }
-    if (kept.empty())
-        throw SliceError("The mesh has no usable triangles (every triangle repeats a vertex).");
-    if (kept.size() > 0xFFFFFFFFull)
-        throw SliceError("The mesh has too many triangles for an STL file.");
-
-    std::vector<char> buf(84 + 50 * kept.size(), 0);
-    const char header[] = "Quorum mesh exported for OrcaSlicer";
-    std::memcpy(buf.data(), header, sizeof(header) - 1);
-    size_t pos = 80;
-    PutU32(buf, pos, static_cast<uint32_t>(kept.size()));
-
-    for (size_t t : kept) {
-        const Vec3& p0 = points[static_cast<size_t>(indices[t])];
-        const Vec3& p1 = points[static_cast<size_t>(indices[t + 1])];
-        const Vec3& p2 = points[static_cast<size_t>(indices[t + 2])];
-
-        // Facet normal from the winding (counter-clockwise = outward).
-        const double ux = p1.x - p0.x, uy = p1.y - p0.y, uz = p1.z - p0.z;
-        const double vx = p2.x - p0.x, vy = p2.y - p0.y, vz = p2.z - p0.z;
-        double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-        const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
-        if (len > 0) { nx /= len; ny /= len; nz /= len; }
-
-        PutFloat(buf, pos, static_cast<float>(nx));
-        PutFloat(buf, pos, static_cast<float>(ny));
-        PutFloat(buf, pos, static_cast<float>(nz));
-        for (const Vec3* p : {&p0, &p1, &p2}) {
-            PutFloat(buf, pos, p->x);
-            PutFloat(buf, pos, p->y);
-            PutFloat(buf, pos, p->z);
-        }
-        pos += 2;  // attribute byte count = 0
-    }
-
-    std::ofstream out(file, std::ios::binary | std::ios::trunc);
-    if (!out)
-        throw SliceError("Could not create the model file " + Show(file));
-    out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
-    out.close();
-    if (!out)
-        throw SliceError("Could not write the model file " + Show(file) + " (is the disk full?)");
-    return kept.size();
-}
-
-// ---------------------------------------------------------------------------
-// Locating OrcaSlicer
-// ---------------------------------------------------------------------------
-
-bool IsFile(const fs::path& p) {
-    std::error_code ec;
-    return !p.empty() && fs::is_regular_file(p, ec);
-}
-
-bool IsDir(const fs::path& p) {
-    std::error_code ec;
-    return !p.empty() && fs::is_directory(p, ec);
-}
-
 std::string ToLower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
 
-fs::path EnvPath(const char* name) {
+bool IsFile(const stdfs::path& p) {
+    std::error_code ec;
+    return !p.empty() && stdfs::is_regular_file(p, ec);
+}
+
+bool IsDir(const stdfs::path& p) {
+    std::error_code ec;
+    return !p.empty() && stdfs::is_directory(p, ec);
+}
+
+std::string FormatNumber(double v) {
+    std::ostringstream s;
+    s << v;
+    return s.str();
+}
+
+// #### LOADING ####
+
+// Any address inside this library, to ask the OS which file it was loaded from.
+const char g_moduleMarker = 0;
+
+stdfs::path LibraryFolder() {
 #ifdef _WIN32
-    std::wstring wname(name, name + std::strlen(name));
-    DWORD n = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
-    if (n == 0) return {};
-    std::wstring value(n, L'\0');
-    n = GetEnvironmentVariableW(wname.c_str(), &value[0], n);
-    value.resize(n);
-    return fs::path(value);
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&g_moduleMarker), &module))
+        throw SliceError("Could not find the folder the slicer library was loaded from.");
+    std::wstring buffer(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(module, &buffer[0], static_cast<DWORD>(buffer.size()));
+    if (n == 0 || n >= buffer.size())
+        throw SliceError("Could not find the folder the slicer library was loaded from.");
+    buffer.resize(n);
+    return stdfs::path(buffer).parent_path();
 #else
-    const char* v = std::getenv(name);
-    return (v && *v) ? fs::path(v) : fs::path();
+    Dl_info info{};
+    if (dladdr(static_cast<const void*>(&g_moduleMarker), &info) == 0 || info.dli_fname == nullptr)
+        throw SliceError("Could not find the folder the slicer library was loaded from.");
+    return stdfs::absolute(stdfs::path(info.dli_fname)).parent_path();
 #endif
 }
 
-// Turn whatever the user pointed at into the executable to run.
-// Returns empty if it cannot be resolved.
-fs::path ResolveExecutable(const fs::path& given) {
-    if (given.empty()) return {};
+// Caller holds g_mutex.
+void EnsureInitialized() {
+    if (g_initialized) return;
 
-#ifdef _WIN32
-    if (IsFile(given)) {
-        const std::string name = ToLower(Show(given.filename()));
-        // Pointed at OrcaSlicer.dll: its launcher sits right beside it.
-        if (name == "orcaslicer.dll") {
-            fs::path exe = given.parent_path() / L"orca-slicer.exe";
-            return IsFile(exe) ? exe : fs::path();
-        }
-        return given;
-    }
-    if (IsDir(given)) {
-        for (const wchar_t* candidate : {L"orca-slicer.exe", L"OrcaSlicer.exe"}) {
-            fs::path exe = given / candidate;
-            if (IsFile(exe)) return exe;
-        }
-    }
-#elif defined(__APPLE__)
-    // OrcaSlicer.app/Contents/MacOS/OrcaSlicer
-    const std::string ext = ToLower(given.extension().string());
-    if (IsDir(given) && ext == ".app") {
-        fs::path exe = given / "Contents" / "MacOS" / "OrcaSlicer";
-        return IsFile(exe) ? exe : fs::path();
-    }
-    if (IsFile(given)) return given;
-    if (IsDir(given)) {
-        for (const char* candidate : {"OrcaSlicer.app/Contents/MacOS/OrcaSlicer",
-                                      "Contents/MacOS/OrcaSlicer", "OrcaSlicer"}) {
-            fs::path exe = given / candidate;
-            if (IsFile(exe)) return exe;
-        }
-    }
-#else
-    // Linux: the binary, an AppImage, or an extracted/installed tree.
-    if (IsFile(given)) return given;
-    if (IsDir(given)) {
-        for (const char* candidate : {"bin/orca-slicer", "orca-slicer", "AppRun",
-                                      "squashfs-root/AppRun", "OrcaSlicer"}) {
-            fs::path exe = given / candidate;
-            if (IsFile(exe)) return exe;
-        }
-    }
-#endif
-    return {};
+    const stdfs::path resources = LibraryFolder() / kResourcesFolderName;
+    if (!IsDir(resources / "profiles"))
+        throw SliceError("OrcaSlicer's resources were not found at " + Show(resources) +
+                         ". The 'resources' folder from OrcaSlicer must sit next to the slicer library.");
+    set_resources_dir(Show(resources));
+
+    // Keep libslic3r away from the user's own OrcaSlicer data folder: with an
+    // empty data folder it reads the bundled profiles in resources.
+    std::error_code ec;
+    const stdfs::path work = stdfs::temp_directory_path(ec) / "QuorumSlicer";
+    stdfs::create_directories(work / "data", ec);
+    stdfs::create_directories(work / "temp", ec);
+    set_data_dir(Show(work / "data"));
+    set_temporary_dir(Show(work / "temp"));
+
+    set_logging_level(1);  // errors only; libslic3r logs a lot at info level
+
+    g_resolver = std::make_unique<PresetBundle>();
+    g_initialized = true;
 }
 
-fs::path FindOnPath(const std::vector<std::string>& names) {
-    fs::path pathVar = EnvPath("PATH");
-    if (pathVar.empty()) return {};
-#ifdef _WIN32
-    const wchar_t sep = L';';
-    const std::wstring all = pathVar.native();
-#else
-    const char sep = ':';
-    const std::string all = pathVar.native();
-#endif
-    size_t start = 0;
-    while (start <= all.size()) {
-        size_t end = all.find(sep, start);
-        if (end == all.npos) end = all.size();
-        fs::path dir(all.substr(start, end - start));
-        if (!dir.empty()) {
-            for (const std::string& n : names) {
-                fs::path exe = dir / fs::path(n);
-                if (IsFile(exe)) return exe;
-            }
-        }
-        start = end + 1;
+// #### PRESETS ####
+
+const char* TypeName(Preset::Type type) {
+    switch (type) {
+    case Preset::TYPE_PRINTER:  return "machine";
+    case Preset::TYPE_PRINT:    return "process";
+    case Preset::TYPE_FILAMENT: return "filament";
+    default:                    return "preset";
     }
-    return {};
 }
 
-std::vector<fs::path> DefaultLocations() {
-    std::vector<fs::path> places;
-#ifdef _WIN32
-    for (const char* var : {"ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"}) {
-        fs::path base = EnvPath(var);
-        if (!base.empty()) places.push_back(base / L"OrcaSlicer");
-    }
-    fs::path local = EnvPath("LOCALAPPDATA");
-    if (!local.empty()) places.push_back(local / L"Programs" / L"OrcaSlicer");
-#elif defined(__APPLE__)
-    places.emplace_back("/Applications/OrcaSlicer.app");
-    fs::path home = EnvPath("HOME");
-    if (!home.empty()) places.push_back(home / "Applications" / "OrcaSlicer.app");
-#else
-    places.emplace_back("/usr/bin/orca-slicer");
-    places.emplace_back("/usr/local/bin/orca-slicer");
-    places.emplace_back("/opt/OrcaSlicer");
-    places.emplace_back("/opt/orca-slicer");
-    fs::path home = EnvPath("HOME");
-    if (!home.empty()) {
-        places.push_back(home / ".local" / "bin" / "orca-slicer");
-        // AppImages are usually dropped in ~/Applications or ~/Downloads.
-        for (const char* folder : {"Applications", "Downloads", "Desktop"}) {
-            std::error_code ec;
-            fs::path dir = home / folder;
-            if (!IsDir(dir)) continue;
-            for (const auto& entry : fs::directory_iterator(dir, ec)) {
-                const std::string name = ToLower(entry.path().filename().string());
-                if (name.rfind("orcaslicer", 0) == 0 &&
-                    name.size() > 9 && name.substr(name.size() - 9) == ".appimage")
-                    places.push_back(entry.path());
-            }
-        }
-    }
-#endif
-    return places;
+// A system preset by name, flattened (inherits and includes resolved).
+// Caller holds g_mutex and has called EnsureInitialized.
+DynamicPrintConfig ResolveSystemPreset(Preset::Type type, const std::string& name) {
+    DynamicPrintConfig config;
+    std::string error;
+    if (!g_resolver->resolve_system_preset(config, type, name,
+                                           ForwardCompatibilitySubstitutionRule::EnableSilent, error))
+        throw SliceError(std::string("Could not load the ") + TypeName(type) + " preset '" + name +
+                         "' from OrcaSlicer's profiles: " + error);
+    return config;
 }
 
-fs::path LocateOrcaSlicer(const fs::path& configured) {
-    if (!configured.empty()) {
-        fs::path exe = ResolveExecutable(configured);
-        if (exe.empty())
-            throw SliceError("OrcaSlicer was not found at " + Show(configured) +
-                             ". Point the Slicer at the OrcaSlicer executable or the "
-                             "folder it is installed in.");
-        return exe;
-    }
-
-    fs::path fromEnv = EnvPath("ORCASLICER_PATH");
-    if (!fromEnv.empty()) {
-        fs::path exe = ResolveExecutable(fromEnv);
-        if (exe.empty())
-            throw SliceError("ORCASLICER_PATH is set to " + Show(fromEnv) +
-                             ", but no OrcaSlicer executable was found there.");
-        return exe;
-    }
-
-    for (const fs::path& place : DefaultLocations()) {
-        fs::path exe = ResolveExecutable(place);
-        if (!exe.empty()) return exe;
-    }
-
-#ifdef _WIN32
-    fs::path onPath = FindOnPath({"orca-slicer.exe"});
-#elif defined(__APPLE__)
-    fs::path onPath = FindOnPath({"OrcaSlicer", "orca-slicer"});
-#else
-    fs::path onPath = FindOnPath({"orca-slicer", "OrcaSlicer"});
-#endif
-    if (!onPath.empty()) return onPath;
-
-    throw SliceError(
-        "OrcaSlicer could not be found. Install it from https://github.com/OrcaSlicer/OrcaSlicer/releases, "
-        "then either call SetOrcaSlicerLocation on the Slicer or set the ORCASLICER_PATH "
-        "environment variable to its install folder.");
+const DynamicPrintConfig& DefaultPreset(Preset::Type type) {
+    auto it = g_defaultPresets.find(static_cast<int>(type));
+    if (it != g_defaultPresets.end()) return it->second;
+    const char* name = type == Preset::TYPE_PRINTER ? kDefaultMachine
+                     : type == Preset::TYPE_PRINT   ? kDefaultProcess
+                                                    : kDefaultFilament;
+    return g_defaultPresets.emplace(static_cast<int>(type), ResolveSystemPreset(type, name)).first->second;
 }
 
-// ---------------------------------------------------------------------------
-// Running OrcaSlicer
-// ---------------------------------------------------------------------------
-
-struct RunResult {
-    int  exitCode = -1;
-    bool timedOut = false;
+struct LoadedPreset {
+    Preset::Type       type = Preset::TYPE_INVALID;
+    std::string        name;
+    DynamicPrintConfig config;
 };
 
-#ifdef _WIN32
+// One OrcaSlicer preset JSON (machine, process or filament).
+//   "from": "system"  -> the bundled preset of the same name, plus this file's values
+//   "inherits": X     -> the bundled preset X, plus this file's values
+//   neither           -> only this file's values (libslic3r's defaults fill the rest)
+LoadedPreset LoadPresetFile(const stdfs::path& file) {
+    if (!IsFile(file))
+        throw SliceError("Settings file not found: " + Show(file));
 
-// Quote one argument the way CommandLineToArgvW / the MSVC runtime parse it.
-std::wstring QuoteWindowsArg(const std::wstring& arg) {
-    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos)
-        return arg;
-    std::wstring out = L"\"";
-    for (size_t i = 0;; ++i) {
-        size_t backslashes = 0;
-        while (i < arg.size() && arg[i] == L'\\') { ++i; ++backslashes; }
-        if (i == arg.size()) {
-            out.append(backslashes * 2, L'\\');
-            break;
+    DynamicPrintConfig fileConfig;
+    std::map<std::string, std::string> keyValues;
+    std::string reason;
+    ConfigSubstitutionContext substitutions{ForwardCompatibilitySubstitutionRule::EnableSilent};
+    // false: "inherits" and "include" go into keyValues, not into the config.
+    fileConfig.load_from_json(Show(file), substitutions, false, keyValues, reason);
+    if (!reason.empty())
+        throw SliceError("Could not read the settings file " + Show(file) + ": " + reason);
+
+    LoadedPreset preset;
+    const std::string type = ToLower(keyValues[BBL_JSON_KEY_TYPE]);
+    if (type == "machine" || type == "printer") preset.type = Preset::TYPE_PRINTER;
+    else if (type == "process" || type == "print") preset.type = Preset::TYPE_PRINT;
+    else if (type == "filament") preset.type = Preset::TYPE_FILAMENT;
+    else
+        throw SliceError("The settings file " + Show(file) +
+                         " needs \"type\": \"machine\", \"process\" or \"filament\".");
+
+    preset.name = keyValues[BBL_JSON_KEY_NAME];
+    if (preset.name.empty()) preset.name = Show(file.stem());
+    const std::string from     = ToLower(keyValues[BBL_JSON_KEY_FROM]);
+    const std::string inherits = keyValues[BBL_JSON_KEY_INHERITS];
+
+    if (from == "system" && !keyValues[BBL_JSON_KEY_NAME].empty())
+        preset.config = ResolveSystemPreset(preset.type, preset.name);
+    else if (!inherits.empty())
+        preset.config = ResolveSystemPreset(preset.type, inherits);
+    preset.config.apply(fileConfig, true);
+    return preset;
+}
+
+// #### ADD SETTINGS ####
+
+// Returns "" if it worked, otherwise a sentence saying what is wrong.
+std::string ApplySetting(DynamicPrintConfig& config, const std::string& key, const std::string& rawValue) {
+    const ConfigOptionDef* def = print_config_def.get(key);
+    if (def == nullptr)
+        return "unknown setting '" + key + "'. Setting names are OrcaSlicer's JSON names, such as layer_height.";
+
+    std::string value = rawValue;
+    const bool isBool    = def->type == coBool || def->type == coBools;
+    const bool isPercent = def->type == coPercent || def->type == coPercents;
+    const bool isNumber  = isPercent || def->type == coFloat || def->type == coFloats ||
+                           def->type == coInt || def->type == coInts;
+
+    if (isBool) {
+        const std::string lower = ToLower(value);
+        if (lower == "true")  value = "1";
+        if (lower == "false") value = "0";
+    }
+    if (isPercent && !value.empty() && value.back() != '%' && value.find(',') == std::string::npos)
+        value += '%';
+    if (def->type == coEnum && !def->enum_values.empty() &&
+        std::find(def->enum_values.begin(), def->enum_values.end(), value) == def->enum_values.end()) {
+        std::string choices;
+        for (const std::string& v : def->enum_values) choices += (choices.empty() ? "" : ", ") + v;
+        return key + ": '" + rawValue + "' isn't one of " + choices;
+    }
+
+    // OrcaSlicer's Bambu presets keep one value per hotend type in array
+    // settings (e.g. three nozzle temperatures). A single value is meant for
+    // all of them, so repeat it to the array's current length; Print::apply
+    // later picks the entry for the actual hotend.
+    if (!def->is_scalar()) {
+        const char separator = def->type == coStrings ? ';' : ',';
+        const ConfigOption* current = config.option(key);
+        const size_t count = current != nullptr
+            ? static_cast<const ConfigOptionVectorBase*>(current)->size() : 0;
+        if (count > 1 && value.find(separator) == std::string::npos) {
+            std::string repeated = value;
+            for (size_t i = 1; i < count; ++i) repeated += separator + value;
+            value = repeated;
         }
-        if (arg[i] == L'"') {
-            out.append(backslashes * 2 + 1, L'\\');
-            out += L'"';
+    }
+
+    DynamicPrintConfig attempt = config;  // only change `config` if everything checks out
+    try {
+        attempt.set_deserialize_strict(key, value);
+    } catch (const std::exception&) {
+        std::string expected = isBool ? "true or false" : isNumber ? "a number" : "text";
+        if (!def->is_scalar() && !isBool) expected += " (or a list separated by commas)";
+        return key + ": '" + rawValue + "' isn't valid here; expected " + expected;
+    }
+
+    if (isNumber) {
+        std::string text = attempt.opt_serialize(key);
+        std::stringstream items(text);
+        std::string item;
+        while (std::getline(items, item, ',')) {
+            if (!item.empty() && item.back() == '%') item.pop_back();
+            double v = 0;
+            try { v = std::stod(item); } catch (...) { continue; }  // "nil" and the like
+            if (v < def->min || v > def->max) {
+                std::string range;
+                if (def->min > -FLT_MAX && def->max < FLT_MAX)
+                    range = "between " + FormatNumber(def->min) + " and " + FormatNumber(def->max);
+                else if (def->min > -FLT_MAX)
+                    range = "at least " + FormatNumber(def->min);
+                else
+                    range = "at most " + FormatNumber(def->max);
+                return key + ": " + rawValue + " is out of range; it must be " + range;
+            }
+        }
+    }
+
+    config = std::move(attempt);
+    return "";
+}
+
+// #### CONFIGURATION ####
+
+// Caller holds g_mutex and has called EnsureInitialized.
+DynamicPrintConfig CombinePresets(const DynamicPrintConfig& printerConfig, const std::string& printerName,
+                                  const DynamicPrintConfig& printConfig,   const std::string& printName,
+                                  const std::vector<LoadedPreset>& filaments) {
+    Preset printer(Preset::TYPE_PRINTER, printerName);
+    printer.config = printerConfig;
+    Preset print(Preset::TYPE_PRINT, printName);
+    print.config = printConfig;
+    std::vector<Preset> filamentPresets;
+    for (const LoadedPreset& f : filaments) {
+        filamentPresets.emplace_back(Preset::TYPE_FILAMENT, f.name);
+        filamentPresets.back().config = f.config;
+    }
+
+    // apply_extruder = false, as the GUI does: Print::apply picks the values
+    // for the actual hotend out of the per-hotend arrays itself.
+    DynamicPrintConfig full = PresetBundle::construct_full_config(
+        printer, print, DynamicPrintConfig(), filamentPresets, false, std::nullopt);
+
+    // What OrcaSlicer's own command line sets before Print::apply.
+    const size_t filamentCount = filaments.size();
+    const auto* nozzles = full.option<ConfigOptionFloats>("nozzle_diameter");
+    const size_t extruderCount = (nozzles != nullptr && !nozzles->values.empty()) ? nozzles->values.size() : 1;
+    std::vector<int>& filamentMap = full.option<ConfigOptionInts>("filament_map", true)->values;
+    if (extruderCount == 1 || filamentMap.size() < filamentCount)
+        filamentMap.assign(filamentCount, 1);
+    if (!full.has("nozzle_volume_type"))
+        full.option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true)->values.resize(extruderCount, nvtStandard);
+    return full;
+}
+
+// Caller holds g_mutex and has called EnsureInitialized.
+const DynamicPrintConfig& DefaultConfig() {
+    if (!g_defaultConfig) {
+        LoadedPreset filament;
+        filament.type   = Preset::TYPE_FILAMENT;
+        filament.name   = kDefaultFilament;
+        filament.config = DefaultPreset(Preset::TYPE_FILAMENT);
+        g_defaultConfig = CombinePresets(DefaultPreset(Preset::TYPE_PRINTER), kDefaultMachine,
+                                         DefaultPreset(Preset::TYPE_PRINT), kDefaultProcess, {filament});
+    }
+    return *g_defaultConfig;
+}
+
+// Caller holds g_mutex and has called EnsureInitialized.
+DynamicPrintConfig BuildConfig(const std::u16string& settingsList, const std::u16string& filamentList,
+                               const std::vector<std::string>& keys, const std::vector<std::string>& values) {
+    std::optional<LoadedPreset> printer, print;
+    std::vector<LoadedPreset> filaments;
+
+    for (const std::u16string& item : SplitList(settingsList)) {
+        LoadedPreset preset = LoadPresetFile(stdfs::absolute(Utf16ToPath(item)));
+        if (preset.type == Preset::TYPE_PRINTER) {
+            if (printer) throw SliceError("More than one machine settings file was given.");
+            printer = std::move(preset);
+        } else if (preset.type == Preset::TYPE_PRINT) {
+            if (print) throw SliceError("More than one process settings file was given.");
+            print = std::move(preset);
         } else {
-            out.append(backslashes, L'\\');
-            out += arg[i];
+            filaments.push_back(std::move(preset));
         }
     }
-    out += L'"';
-    return out;
-}
-
-std::string WindowsErrorText(DWORD code) {
-    wchar_t* text = nullptr;
-    FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
-                   FORMAT_MESSAGE_IGNORE_INSERTS,
-                   nullptr, code, 0, reinterpret_cast<LPWSTR>(&text), 0, nullptr);
-    std::string msg = "error " + std::to_string(code);
-    if (text) {
-        std::wstring w(text);
-        LocalFree(text);
-        while (!w.empty() && (w.back() == L'\n' || w.back() == L'\r')) w.pop_back();
-        msg += ": " + Utf16ToUtf8(std::u16string(w.begin(), w.end()));
+    for (const std::u16string& item : SplitList(filamentList)) {
+        LoadedPreset preset = LoadPresetFile(stdfs::absolute(Utf16ToPath(item)));
+        if (preset.type != Preset::TYPE_FILAMENT)
+            throw SliceError("'" + Utf16ToUtf8(item) + "' was given as a filament, but it is a " +
+                             TypeName(preset.type) + " settings file.");
+        filaments.push_back(std::move(preset));
     }
-    return msg;
-}
 
-RunResult RunProcess(const fs::path& exe, const std::vector<fs::path>& args,
-                     const fs::path& logFile, const fs::path& workDir) {
-    std::wstring cmd = QuoteWindowsArg(exe.native());
-    for (const fs::path& a : args) cmd += L" " + QuoteWindowsArg(a.native());
-
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
-    HANDLE log = CreateFileW(logFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa,
-                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (log == INVALID_HANDLE_VALUE)
-        throw SliceError("Could not create the log file " + Show(logFile) + " (" +
-                         WindowsErrorText(GetLastError()) + ")");
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                             OPEN_EXISTING, 0, nullptr);
-
-    // Hand the child only these three handles, not everything the JVM has open.
-    HANDLE inherit[2] = {log, nul};
-    const DWORD inheritCount = (nul != INVALID_HANDLE_VALUE) ? 2 : 1;
-    SIZE_T attrSize = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
-    std::vector<char> attrBuf(attrSize);
-    auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
-    bool haveAttrs = InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
-                     UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                               inherit, inheritCount * sizeof(HANDLE),
-                                               nullptr, nullptr);
-
-    STARTUPINFOEXW si{};
-    si.StartupInfo.cb = sizeof(si);
-    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.StartupInfo.hStdInput  = (nul != INVALID_HANDLE_VALUE) ? nul : nullptr;
-    si.StartupInfo.hStdOutput = log;
-    si.StartupInfo.hStdError  = log;
-    if (haveAttrs) si.lpAttributeList = attrs;
-
-    PROCESS_INFORMATION pi{};
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-    cmdBuf.push_back(L'\0');
-
-    // orca-slicer.exe loads OrcaSlicer.dll from its own folder and calls
-    // orcaslicer_main(argc, argv) with these arguments.
-    BOOL ok = CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT |
-                                 (haveAttrs ? EXTENDED_STARTUPINFO_PRESENT : 0),
-                             nullptr, workDir.c_str(),
-                             reinterpret_cast<STARTUPINFOW*>(&si), &pi);
-    const DWORD createError = GetLastError();
-    if (haveAttrs) DeleteProcThreadAttributeList(attrs);
-    CloseHandle(log);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok)
-        throw SliceError("Could not start " + Show(exe) + " (" + WindowsErrorText(createError) + ")");
-
-    RunResult result;
-    const DWORD waitMs = static_cast<DWORD>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(kSliceTimeout).count());
-    if (WaitForSingleObject(pi.hProcess, waitMs) == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, 5000);
-        result.timedOut = true;
-    }
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    result.exitCode = static_cast<int>(code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return result;
-}
-
-#else  // POSIX: macOS and Linux
-
-RunResult RunProcess(const fs::path& exe, const std::vector<fs::path>& args,
-                     const fs::path& logFile, const fs::path& /*workDir*/) {
-    // All paths passed to OrcaSlicer are absolute, so the working directory
-    // does not matter (and posix_spawn has no portable chdir).
-    std::vector<std::string> storage;
-    storage.push_back(exe.native());
-    for (const fs::path& a : args) storage.push_back(a.native());
-    std::vector<char*> argv;
-    for (std::string& s : storage) argv.push_back(&s[0]);
-    argv.push_back(nullptr);
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, logFile.c_str(),
-                                     O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
-
-    // The JVM blocks/ignores some signals; give the child the defaults.
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    sigset_t noSignals, allSignals;
-    sigemptyset(&noSignals);
-    sigfillset(&allSignals);
-    posix_spawnattr_setsigmask(&attr, &noSignals);
-    posix_spawnattr_setsigdefault(&attr, &allSignals);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-
-    pid_t pid = 0;
-    const int err = posix_spawn(&pid, exe.c_str(), &actions, &attr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
-    posix_spawnattr_destroy(&attr);
-    if (err != 0)
-        throw SliceError("Could not start " + Show(exe) + " (" + std::strerror(err) + ")");
-
-    RunResult result;
-    const auto deadline = std::chrono::steady_clock::now() + kSliceTimeout;
-    int status = 0;
-    for (;;) {
-        const pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid) break;
-        if (r < 0 && errno != EINTR) {
-            // Someone else reaped it (e.g. SIGCHLD set to SIG_IGN). Nothing to report.
-            status = 0;
-            break;
+    DynamicPrintConfig config;
+    if (!printer && !print && filaments.empty()) {
+        config = DefaultConfig();
+    } else {
+        if (filaments.empty()) {
+            LoadedPreset filament;
+            filament.type   = Preset::TYPE_FILAMENT;
+            filament.name   = kDefaultFilament;
+            filament.config = DefaultPreset(Preset::TYPE_FILAMENT);
+            filaments.push_back(std::move(filament));
         }
-        if (std::chrono::steady_clock::now() > deadline) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
-            result.timedOut = true;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        config = CombinePresets(printer ? printer->config : DefaultPreset(Preset::TYPE_PRINTER),
+                                printer ? printer->name   : std::string(kDefaultMachine),
+                                print   ? print->config   : DefaultPreset(Preset::TYPE_PRINT),
+                                print   ? print->name     : std::string(kDefaultProcess),
+                                filaments);
     }
 
-    if (WIFEXITED(status))
-        result.exitCode = WEXITSTATUS(status);
-    else if (WIFSIGNALED(status))
-        result.exitCode = 128 + WTERMSIG(status);
-    return result;
-}
-
-#endif
-
-// Last few lines of OrcaSlicer's output, for error messages.
-std::string LogTail(const fs::path& logFile, size_t maxLines = 15) {
-    std::ifstream in(logFile, std::ios::binary);
-    if (!in) return {};
-    std::vector<std::string> lines;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.find_first_not_of(" \t") == std::string::npos) continue;
-        lines.push_back(line);
-        if (lines.size() > maxLines) lines.erase(lines.begin());
+    if (keys.size() != values.size())
+        throw SliceError("The setting names and values don't match up (" + std::to_string(keys.size()) +
+                         " names, " + std::to_string(values.size()) + " values).");
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const std::string problem = ApplySetting(config, keys[i], values[i]);
+        if (!problem.empty()) throw SliceError(problem);
     }
-    std::string out;
-    for (const std::string& l : lines) out += "\n    " + l;
-    return out;
+    return config;
 }
 
-// ---------------------------------------------------------------------------
-// The slice itself
-// ---------------------------------------------------------------------------
+// #### SLICING ####
 
-fs::path Slice(const std::vector<float>& vertices,
-               std::vector<int32_t> indices,
-               const std::u16string& settingsList,
-               const std::u16string& filamentList,
-               const std::u16string& outputFolderText) {
+// Caller holds g_mutex.
+stdfs::path SliceModel(const std::vector<float>& vertices,
+                       std::vector<int32_t> indices,
+                       const std::u16string& settingsList,
+                       const std::u16string& filamentList,
+                       const std::u16string& outputFolderText,
+                       const std::u16string& gcodeNameText,
+                       const std::vector<std::string>& keys,
+                       const std::vector<std::string>& values) {
     // ---- Validate the mesh ------------------------------------------------
     if (vertices.empty() || vertices.size() % 3 != 0)
         throw SliceError("The vertex array must hold x, y, z for each vertex (its size must be a "
@@ -758,107 +603,96 @@ fs::path Slice(const std::vector<float>& vertices,
             throw SliceError("Index " + std::to_string(i) + " is " + std::to_string(indices[i]) +
                              ", but there are only " + std::to_string(vertexCount) + " vertices.");
 
-    // ---- Settings files ---------------------------------------------------
-    // OrcaSlicer takes printer + process presets in --load-settings and one
-    // file per filament in --load-filaments, each list separated by ';'.
-    const std::vector<std::u16string> settings  = SplitList(settingsList);
-    const std::vector<std::u16string> filaments = SplitList(filamentList);
-    std::vector<fs::path> settingsPaths, filamentPaths;
-    for (const auto& s : settings) {
-        fs::path p = fs::absolute(Utf16ToPath(s));
-        if (!IsFile(p)) throw SliceError("Settings file not found: " + Show(p));
-        settingsPaths.push_back(p);
-    }
-    for (const auto& s : filaments) {
-        fs::path p = fs::absolute(Utf16ToPath(s));
-        if (!IsFile(p)) throw SliceError("Filament file not found: " + Show(p));
-        filamentPaths.push_back(p);
-    }
-    auto joinList = [](const std::vector<fs::path>& paths) {
-        fs::path::string_type joined;
-        for (size_t i = 0; i < paths.size(); ++i) {
-            if (i) joined += fs::path::value_type(';');
-            joined += paths[i].native();
-        }
-        return fs::path(joined);
-    };
-
     // ---- Output folder ----------------------------------------------------
     if (outputFolderText.empty())
         throw SliceError("No output folder was given.");
     std::error_code ec;
-    fs::path outDir = fs::absolute(Utf16ToPath(outputFolderText), ec);
+    stdfs::path outDir = stdfs::absolute(Utf16ToPath(outputFolderText), ec);
     if (ec) throw SliceError("Bad output folder path: " + Utf16ToUtf8(outputFolderText));
-    fs::create_directories(outDir, ec);
+    stdfs::create_directories(outDir, ec);
     if (!IsDir(outDir))
         throw SliceError("Could not create the output folder " + Show(outDir));
-    outDir = fs::weakly_canonical(outDir, ec);
+    outDir = stdfs::weakly_canonical(outDir, ec);
+    // "cute_fox.stl", "cute_fox" or "models/cute_fox.stl" -> "cute_fox.gcode"
+    stdfs::path gcodeName = Utf16ToPath(gcodeNameText).filename();
+    const std::string modelExtension = ToLower(Show(gcodeName.extension()));
+    for (const char* known : {".stl", ".obj", ".3mf", ".step", ".stp", ".amf", ".gcode"})
+        if (modelExtension == known) { gcodeName.replace_extension(); break; }
+    if (gcodeName.empty() || gcodeName == "." || gcodeName == "..")
+        gcodeName = kDefaultGcodeName;
+    gcodeName += ".gcode";
+    const stdfs::path gcodeFile = outDir / gcodeName;
+    stdfs::remove(gcodeFile, ec);  // never hand back G-code left over from an earlier run
 
-    const fs::path modelFile = outDir / kModelFileName;
-    const fs::path logFile   = outDir / kLogFileName;
-    const fs::path finalGcode = outDir / kGcodeFileName;
-    const fs::path orcaGcode = outDir / "plate_1.gcode";  // OrcaSlicer's own name
+    // ---- Settings -----------------------------------------------------------
+    EnsureInitialized();
+    DynamicPrintConfig config = BuildConfig(settingsList, filamentList, keys, values);
 
-    // Never hand back a G-code file left over from an earlier run.
-    fs::remove(orcaGcode, ec);
-    fs::remove(finalGcode, ec);
-
-    WriteBinaryStl(modelFile, vertices, indices);
-
-    // ---- Run OrcaSlicer ---------------------------------------------------
-    // The caller holds g_mutex, so g_orcaPath can be read directly.
-    const fs::path exe = LocateOrcaSlicer(g_orcaPath);
-
-    std::vector<fs::path> args = {
-        "--slice", "0",          // slice every plate (there is one)
-        "--arrange", "1",        // centre the model on the bed
-        "--ensure-on-bed",       // drop it so its lowest point sits on the bed
-    };
-    if (!settingsPaths.empty()) {
-        args.emplace_back("--load-settings");
-        args.push_back(joinList(settingsPaths));
+    // ---- Mesh -> Model ------------------------------------------------------
+    std::vector<Vec3f> points(vertexCount);
+    for (size_t i = 0; i < vertexCount; ++i) {
+        const float x = vertices[3 * i], y = vertices[3 * i + 1], z = vertices[3 * i + 2];
+        points[i] = kConvertYUpToZUp ? Vec3f(x, -z, y) : Vec3f(x, y, z);
     }
-    if (!filamentPaths.empty()) {
-        args.emplace_back("--load-filaments");
-        args.push_back(joinList(filamentPaths));
+    std::vector<Vec3i32> faces;
+    faces.reserve(indices.size() / 3);
+    for (size_t t = 0; t + 2 < indices.size(); t += 3) {
+        const int32_t a = indices[t], b = indices[t + 1], c = indices[t + 2];
+        if (a != b && b != c && a != c) faces.emplace_back(a, b, c);  // drop degenerate triangles
     }
-    args.emplace_back("--outputdir");
-    args.push_back(outDir);
-    args.push_back(modelFile);
+    if (faces.empty())
+        throw SliceError("The mesh has no usable triangles (every triangle repeats a vertex).");
 
-    const RunResult run = RunProcess(exe, args, logFile, outDir);
+    Model model;
+    ModelObject* object = model.add_object();
+    object->name = "QuorumModel";
+    object->add_volume(TriangleMesh(points, faces));
+    ModelInstance* instance = object->add_instance();
+    object->center_around_origin();
 
-    if (run.timedOut)
-        throw SliceError("OrcaSlicer did not finish within " +
-                         std::to_string(std::chrono::duration_cast<std::chrono::minutes>(kSliceTimeout).count()) +
-                         " minutes and was stopped. Its output is in " + Show(logFile));
-    if (run.exitCode != 0 || !IsFile(orcaGcode)) {
-        std::ostringstream msg;
-        msg << "OrcaSlicer could not slice the model (exit code " << run.exitCode << ").";
-        if (settingsPaths.empty())
-            msg << " No printer/process settings were given; add them with AddSettingsFile.";
-        const std::string tail = LogTail(logFile);
-        if (!tail.empty()) msg << "\n  Last lines of " << Show(logFile) << ":" << tail;
-        throw SliceError(msg.str());
-    }
+    // Middle of the bed, lowest point on the bed (what --arrange and
+    // --ensure-on-bed did for a single model).
+    Vec2d bedCenter(0.0, 0.0);
+    if (const auto* area = config.option<ConfigOptionPoints>("printable_area"); area != nullptr && !area->values.empty())
+        bedCenter = BoundingBoxf(area->values).center();
+    instance->set_offset(Vec3d(bedCenter.x(), bedCenter.y(), 0.0));
+    object->ensure_on_bed();
 
-    fs::rename(orcaGcode, finalGcode, ec);
-    return ec ? orcaGcode : finalGcode;
+    // ---- Slice --------------------------------------------------------------
+    Print print;
+    print.set_status_silent();
+    print.apply(model, config);
+
+    // OrcaSlicer checks the printer model the same way before validating.
+    const std::string& printerModel = config.opt_string("printer_model", true);
+    print.is_BBL_printer() = printerModel.compare(0, 9, "Bambu Lab") == 0;
+
+    std::vector<StringObjectException> warnings;
+    const StringObjectException error = print.validate(&warnings);
+    if (!error.string.empty())
+        throw SliceError("These settings can't print this model: " + error.string);
+
+    print.process();
+
+    GCodeProcessorResult result;
+    const std::string written = print.export_gcode(Show(gcodeFile), &result, nullptr);
+    const stdfs::path writtenPath = written.empty() ? gcodeFile : Utf8ToPath(written);
+    if (!IsFile(writtenPath))
+        throw SliceError("Slicing finished, but no G-code was written to " + Show(writtenPath));
+    return writtenPath;
 }
 
 }  // namespace
 
-// ===========================================================================
-// JNI entry points
-// ===========================================================================
-
+// #### JNI ####
 extern "C" {
 
 JNIEXPORT jstring JNICALL
-Java_plugins_quorum_Libraries_Game_Graphics_Models_Printing_Slicer_OrcaSlice(
+Java_plugins_quorum_Libraries_Game_Graphics_Models_Printing_Slicer_SliceOrca(
         JNIEnv* env, jclass /*cls*/,
         jfloatArray jvertices, jintArray jindices,
-        jstring jsettings, jstring jfilament, jstring joutputFolder) {
+        jstring jsettings, jstring jfilament, jstring joutputFolder,
+        jstring jgcodeName, jobjectArray jkeys, jobjectArray jvalues) {
     try {
         if (jvertices == nullptr)
             throw SliceError("The vertex array is undefined.");
@@ -879,16 +713,19 @@ Java_plugins_quorum_Libraries_Game_Graphics_Models_Printing_Slicer_OrcaSlice(
         const std::u16string settings = JavaToUtf16(env, jsettings);
         const std::u16string filament = JavaToUtf16(env, jfilament);
         const std::u16string output   = JavaToUtf16(env, joutputFolder);
+        const std::u16string name     = JavaToUtf16(env, jgcodeName);
+        const std::vector<std::string> keys   = JavaToStrings(env, jkeys, "setting names");
+        const std::vector<std::string> values = JavaToStrings(env, jvalues, "setting values");
 
         std::lock_guard<std::mutex> lock(g_mutex);
-        const fs::path gcode = Slice(vertices, std::move(indices), settings, filament, output);
+        const stdfs::path gcode = SliceModel(vertices, std::move(indices), settings, filament, output, name, keys, values);
         return NewJavaString(env, PathToUtf16(gcode));
     } catch (const SliceError& e) {
         ThrowJava(env, "java/lang/RuntimeException", e.what());
-    } catch (const fs::filesystem_error& e) {
+    } catch (const stdfs::filesystem_error& e) {
         ThrowJava(env, "java/lang/RuntimeException", std::string("File error while slicing: ") + e.what());
     } catch (const std::bad_alloc&) {
-        ThrowJava(env, "java/lang/OutOfMemoryError", "Out of memory while preparing the model for OrcaSlicer.");
+        ThrowJava(env, "java/lang/OutOfMemoryError", "Out of memory while slicing the model.");
     } catch (const std::exception& e) {
         ThrowJava(env, "java/lang/RuntimeException", std::string("Slicing failed: ") + e.what());
     } catch (...) {
@@ -897,16 +734,47 @@ Java_plugins_quorum_Libraries_Game_Graphics_Models_Printing_Slicer_OrcaSlice(
     return nullptr;
 }
 
-JNIEXPORT void JNICALL
-Java_plugins_quorum_Libraries_Game_Graphics_Models_Printing_Slicer_SetOrcaSlicerPath(
-        JNIEnv* env, jclass /*cls*/, jstring jpath) {
+// Returns "" if key = value is a valid setting, otherwise what is wrong.
+// Only needs libslic3r's setting definitions, not the resources folder.
+JNIEXPORT jstring JNICALL
+Java_plugins_quorum_Libraries_Game_Graphics_Models_Printing_Slicer_checkSetting(
+        JNIEnv* env, jclass /*cls*/, jstring jkey, jstring jvalue) {
     try {
-        const std::u16string path = JavaToUtf16(env, jpath);
+        if (jkey == nullptr) return NewJavaString(env, std::string("The setting name is undefined."));
+        if (jvalue == nullptr) return NewJavaString(env, std::string("The setting value is undefined."));
+        DynamicPrintConfig scratch;
+        const std::string problem = ApplySetting(scratch, JavaToUtf8(env, jkey), JavaToUtf8(env, jvalue));
+        return NewJavaString(env, problem);
+    } catch (const std::exception& e) {
+        ThrowJava(env, "java/lang/RuntimeException", std::string("Could not check the setting: ") + e.what());
+    } catch (...) {
+        ThrowJava(env, "java/lang/RuntimeException", "Could not check the setting.");
+    }
+    return nullptr;
+}
+
+// The value a setting has in the default presets, as OrcaSlicer's JSON writes it.
+JNIEXPORT jstring JNICALL
+Java_plugins_quorum_Libraries_Game_Graphics_Models_Printing_Slicer_getDefault(
+        JNIEnv* env, jclass /*cls*/, jstring jkey) {
+    try {
+        const std::string key = JavaToUtf8(env, jkey);
+        if (print_config_def.get(key) == nullptr)
+            throw SliceError("unknown setting '" + key + "'");
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_orcaPath = path.empty() ? fs::path() : Utf16ToPath(path);
+        EnsureInitialized();
+        const DynamicPrintConfig& defaults = DefaultConfig();
+        if (defaults.has(key))
+            return NewJavaString(env, defaults.opt_serialize(key));
+        // Not in the presets: libslic3r's own default.
+        const ConfigOption* fallback = print_config_def.get(key)->default_value.get();
+        return NewJavaString(env, fallback != nullptr ? fallback->serialize() : std::string());
     } catch (const std::exception& e) {
         ThrowJava(env, "java/lang/RuntimeException", e.what());
+    } catch (...) {
+        ThrowJava(env, "java/lang/RuntimeException", "Could not read the setting.");
     }
+    return nullptr;
 }
 
 }  // extern "C"
